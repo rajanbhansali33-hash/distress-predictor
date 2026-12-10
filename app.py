@@ -21,15 +21,32 @@ INPUTS = {
 }
 
 
-def predict(inputs):
-    """inputs: table with the 6 INPUTS columns (blanks allowed). Returns chance of distress per row."""
-    rows = pd.DataFrame([a['medians']] * len(inputs))          # start every row with typical values
-    for col, (model_col, divide) in INPUTS.items():
-        given = pd.to_numeric(inputs[col], errors='coerce').reset_index(drop=True) / divide
+def predict(values):
+    """values: table with the 6 model columns in model units (decimals), blanks allowed."""
+    rows = pd.DataFrame([a['medians']] * len(values))          # start every row with typical values
+    for model_col, _ in INPUTS.values():
+        given = pd.to_numeric(values[model_col], errors='coerce').reset_index(drop=True)
         rows[model_col] = given.fillna(rows[model_col])         # blank -> typical (median) value
     rows = rows[a['num_cols']].clip(a['low'], a['high'], axis=1)    # same capping as step 2c
     rows[a['num_cols']] = a['scaler'].transform(rows[a['num_cols']])  # same scaling as step 7
     return a['model'].predict_proba(rows[a['features']])[:, 1]
+
+
+def read_sheet(df):
+    """Accepts the app template (ROA % ...) or the original Kaggle/NSE file (Return On Assets ...).
+    Returns: shown values (template units), model values (decimals), list of columns not found."""
+    shown, model, absent = pd.DataFrame(index=df.index), pd.DataFrame(index=df.index), []
+    for col, (model_col, divide) in INPUTS.items():
+        if col in df.columns:                                  # template: % columns divided by 100
+            v = pd.to_numeric(df[col], errors='coerce')
+            shown[col], model[model_col] = v, v / divide
+        elif model_col in df.columns:                          # Kaggle file: already decimals
+            v = pd.to_numeric(df[model_col], errors='coerce')
+            shown[col], model[model_col] = v * divide, v
+        else:
+            absent.append(col)
+            shown[col], model[model_col] = float('nan'), float('nan')
+    return shown, model, absent
 
 
 one, many = st.tabs(['One company', 'Upload many companies (Excel / CSV)'])
@@ -48,7 +65,8 @@ with one:
                               help='Average credit period: how many days customers take to pay')
 
     if st.button('Predict distress'):
-        p = predict(pd.DataFrame([[roa, margin, debt, cash, turnover, dso]], columns=list(INPUTS)))[0]
+        typed = pd.DataFrame([[roa, margin, debt, cash, turnover, dso]], columns=list(INPUTS))
+        p = predict(read_sheet(typed)[1])[0]
         st.metric('Chance of distress next year', f'{p:.0%}')
         if p >= a['cutoff']:
             st.error('High risk – review this company in detail')
@@ -65,7 +83,8 @@ with many:
     buf = io.BytesIO()
     template.to_excel(buf, index=False)
     st.download_button('Download Excel template', buf.getvalue(), 'distress_template.xlsx')
-    st.caption("Leave a cell blank if you don't know that ratio – the app uses a typical NSE value instead.")
+    st.caption("Leave a cell blank if you don't know that ratio – the app uses a typical NSE value instead. "
+               "The original Kaggle NSE ratios file also works.")
 
     st.write('**Step 2.** Upload your filled sheet.')
     file = st.file_uploader('Excel (.xlsx) or CSV file', type=['xlsx', 'csv'])
@@ -75,23 +94,26 @@ with many:
         df.columns = [str(c).strip() for c in df.columns]
         df = df.dropna(how='all').reset_index(drop=True)
 
-        absent = [c for c in INPUTS if c not in df.columns]
+        shown, model, absent = read_sheet(df)
         if len(absent) == len(INPUTS):
             st.error('None of the ratio columns were found. Please use the template column names.')
             st.stop()
         if absent:
             st.warning(f'Columns not found, typical values used for all rows: {", ".join(absent)}')
-        for c in absent:
-            df[c] = None
-        if 'Company' not in df.columns:
-            df.insert(0, 'Company', [f'Company {i + 1}' for i in range(len(df))])
 
-        inputs = df[list(INPUTS)].apply(pd.to_numeric, errors='coerce')
-        missing = inputs.isna().sum(axis=1)
-        prob = predict(inputs)
+        if 'Company' in df.columns:
+            names = df['Company']
+        elif 'Stock' in df.columns:                            # Kaggle file uses "Stock"
+            names = df['Stock']
+        else:
+            names = pd.Series([f'Company {i + 1}' for i in range(len(df))])
+        missing = shown.isna().sum(axis=1)
+        prob = predict(model)
 
-        result = df[['Company']].copy()
-        result[list(INPUTS)] = inputs
+        result = pd.DataFrame({'Company': names.values})
+        if 'Year' in df.columns:
+            result['Year'] = df['Year'].values
+        result[list(INPUTS)] = shown.round(2).values
         result['Ratios missing'] = missing.values
         result['Chance of distress'] = [f'{p:.0%}' for p in prob]
         result['Action'] = ['REVIEW – high risk' if p >= a['cutoff'] else 'No action' for p in prob]
