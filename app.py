@@ -21,7 +21,7 @@ INPUTS = {
 }
 
 
-def predict(values):
+def prepare(values):
     """values: table with the 6 model columns in model units (decimals), blanks allowed."""
     rows = pd.DataFrame([a['medians']] * len(values))          # start every row with typical values
     for model_col, _ in INPUTS.values():
@@ -29,7 +29,57 @@ def predict(values):
         rows[model_col] = given.fillna(rows[model_col])         # blank -> typical (median) value
     rows = rows[a['num_cols']].clip(a['low'], a['high'], axis=1)    # same capping as step 2c
     rows[a['num_cols']] = a['scaler'].transform(rows[a['num_cols']])  # same scaling as step 7
-    return a['model'].predict_proba(rows[a['features']])[:, 1]
+    return rows[a['features']]
+
+
+def predict(values):
+    return a['model'].predict_proba(prepare(values))[:, 1]
+
+
+# ---- Explanation: how much each ratio pushes the risk up or down vs a typical NSE company
+NICE = {'Return On Assets': ('return on assets', '%'), 'Operating Profit Margin': ('operating margin', '%'),
+        'Debt To Assets': ('debt to assets', '%'), 'Cash Ratio': ('cash ratio', 'x'),
+        'Asset Turnover': ('asset turnover', 'x'), 'Days Sales Outstanding': ('days sales outstanding', ' days')}
+typical = prepare(pd.DataFrame([a['medians']])).iloc[0]       # the typical company, scaled
+coef = pd.Series(a['model'].coef_[0], index=a['features'])
+
+
+def show(model_col, v):
+    unit = NICE[model_col][1]
+    return f'{v * 100:.1f}%' if unit == '%' else f'{v:.2f}{unit}' if unit == 'x' else f'{v:.0f}{unit}'
+
+
+def reasons(values):
+    """For each row: (list of factors raising risk, list lowering risk), biggest first."""
+    effect = (prepare(values) - typical) * coef                # + raises risk, - lowers it
+    out = []
+    for i in range(len(values)):
+        up, down = [], []
+        for col, e in effect.iloc[i].sort_values(key=abs, ascending=False).items():
+            v = pd.to_numeric(values[col].iloc[i], errors='coerce')
+            if pd.isna(v) or abs(e) < 0.05:                    # blank or close to typical: skip
+                continue
+            word = 'high' if v > a['medians'][col] else 'low'
+            text = f"{word} {NICE[col][0]} ({show(col, v)} vs typical {show(col, a['medians'][col])})"
+            (up if e > 0 else down).append(text)
+        out.append((up[:3], down[:3]))
+    return out
+
+
+def sentence(name, p, up, down):
+    """One-paragraph explanation: Company X is / is not at risk because ..."""
+    if p >= a['cutoff']:
+        head = f'**{name} is at HIGH risk of financial distress ({p:.0%})**'
+        main, other = up, down
+        because, but = 'mainly because of', 'Points in its favour'
+    else:
+        head = f'**{name} is NOT likely to be in financial distress ({p:.0%})**'
+        main, other = down, up
+        because, but = 'mainly because of', 'Points to watch'
+    text = head + (f' {because} ' + '; '.join(main) + '.' if main else ' – its ratios are close to a typical NSE company.')
+    if other:
+        text += f' {but}: ' + '; '.join(other) + '.'
+    return text
 
 
 def read_sheet(df):
@@ -53,6 +103,7 @@ one, many = st.tabs(['One company', 'Upload many companies (Excel / CSV)'])
 
 # ---------------- Tab 1: type in one company
 with one:
+    name = st.text_input('Company name', 'Company X')
     col1, col2 = st.columns(2)
     with col1:
         roa = st.number_input('Return on assets (%)', -50.0, 50.0, 4.0, help='Net profit ÷ total assets')
@@ -66,12 +117,17 @@ with one:
 
     if st.button('Predict distress'):
         typed = pd.DataFrame([[roa, margin, debt, cash, turnover, dso]], columns=list(INPUTS))
-        p = predict(read_sheet(typed)[1])[0]
+        model_vals = read_sheet(typed)[1]
+        p = predict(model_vals)[0]
+        up, down = reasons(model_vals)[0]
+        st.subheader(name or 'Company X')
         st.metric('Chance of distress next year', f'{p:.0%}')
         if p >= a['cutoff']:
             st.error('High risk – review this company in detail')
         else:
             st.success('Low risk – no action needed')
+        st.markdown('#### Why?')
+        st.markdown(sentence(name or 'Company X', p, up, down))
 
 # ---------------- Tab 2: upload a sheet of many companies
 with many:
@@ -109,6 +165,7 @@ with many:
             names = pd.Series([f'Company {i + 1}' for i in range(len(df))])
         missing = shown.isna().sum(axis=1)
         prob = predict(model)
+        why = reasons(model)
 
         result = pd.DataFrame({'Company': names.values})
         if 'Year' in df.columns:
@@ -120,11 +177,21 @@ with many:
         result['Note'] = ['Low reliability – 3+ ratios missing' if m >= 3
                           else 'Some ratios missing – typical values used' if m > 0 else ''
                           for m in missing]
+        result['Reason'] = [sentence(n, p, u, d).replace('**', '')
+                            for n, p, (u, d) in zip(names.values, prob, why)]
 
         c1, c2 = st.columns(2)
         c1.metric('Companies checked', len(result))
         c2.metric('Need review', int((prob >= a['cutoff']).sum()))
-        st.dataframe(result, hide_index=True, use_container_width=True)
+        st.dataframe(result, hide_index=True, use_container_width=True,
+                     column_config={'Reason': st.column_config.TextColumn(width='large')})
+
+        st.markdown('#### Explanation for each company')
+        for n, p, text in list(zip(names.values, prob, result['Reason']))[:200]:
+            (st.error if p >= a['cutoff'] else st.success)(text)
+        if len(result) > 200:
+            st.caption(f'Showing the first 200 of {len(result)}. All reasons are in the "Reason" column '
+                       'and in the downloaded Excel.')
 
         out = io.BytesIO()
         result.to_excel(out, index=False)
